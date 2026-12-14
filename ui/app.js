@@ -1,14 +1,14 @@
 "use strict";
 
 /* ===========================================================================
- * MenuCal UI: calendar (month/week/day with swipe), world clock and settings.
- * Talks to the Rust side through Tauri commands; falls back to localStorage
- * when opened in a plain browser, which is handy for UI work.
+ * MenuCal UI: one view with the calendar on top and city clocks below.
+ * Picking a date moves the clocks to that day; shifting the clocks past
+ * midnight moves the calendar selection. Talks to Rust via Tauri commands
+ * and falls back to localStorage when opened in a plain browser.
  * ======================================================================== */
 
 const TAURI = window.__TAURI__;
 const DEFAULT_SHORTCUT = "Control+L";
-
 const invoke = TAURI ? TAURI.core.invoke : mockInvoke;
 
 async function mockInvoke(cmd, args) {
@@ -22,9 +22,13 @@ async function mockInvoke(cmd, args) {
       { name: "Tokyo", tz: "Asia/Tokyo" },
     ],
   };
+  let stored = {};
+  try { stored = JSON.parse(localStorage.getItem(key) || "{}"); } catch { /* storage unavailable */ }
   switch (cmd) {
-    case "get_settings": return { ...defaults, ...JSON.parse(localStorage.getItem(key) || "{}") };
-    case "save_settings": localStorage.setItem(key, JSON.stringify(args.settings)); return args.settings;
+    case "get_settings": return { ...defaults, ...stored };
+    case "save_settings":
+      try { localStorage.setItem(key, JSON.stringify(args.settings)); } catch { /* ignore */ }
+      return args.settings;
     default: return null;
   }
 }
@@ -34,12 +38,11 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 
 const state = {
   settings: null,
-  tab: "calendar",
   view: "month",
   cursor: startOfDay(new Date()),
-  pinned: null,          // ms timestamp the world clock is showing, or null for "now"
+  pinned: null, // ms timestamp the clocks show, or null for live "now"
   hiddenAt: null,
-  todayKey: dateKey(new Date()),
+  todayKey: "",
 };
 
 /* -------------------------------------------------------------- dates --- */
@@ -47,37 +50,31 @@ const state = {
 function startOfDay(d) { return new Date(d.getFullYear(), d.getMonth(), d.getDate()); }
 function addDays(d, n) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n); }
 function addMonths(d, n) {
-  const target = new Date(d.getFullYear(), d.getMonth() + n, 1);
-  const last = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
-  target.setDate(Math.min(d.getDate(), last));
-  return target;
+  const t = new Date(d.getFullYear(), d.getMonth() + n, 1);
+  t.setDate(Math.min(d.getDate(), new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate()));
+  return t;
 }
 function sameDay(a, b) { return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate(); }
 function dateKey(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; }
 function fromKey(k) { const [y, m, d] = k.split("-").map(Number); return new Date(y, m - 1, d); }
 function isoWeek(d) {
   const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
-  const day = t.getUTCDay() || 7;
-  t.setUTCDate(t.getUTCDate() + 4 - day);
-  const yearStart = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
-  return Math.ceil(((t - yearStart) / 86400000 + 1) / 7);
+  t.setUTCDate(t.getUTCDate() + 4 - (t.getUTCDay() || 7));
+  return Math.ceil(((t - Date.UTC(t.getUTCFullYear(), 0, 1)) / 86400000 + 1) / 7);
 }
 function dayOfYear(d) { return Math.round((Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - Date.UTC(d.getFullYear(), 0, 1)) / 86400000) + 1; }
-function daysInYear(y) { return new Date(y, 1, 29).getMonth() === 1 ? 366 : 365; }
-function weekStart(d) {
-  const ws = state.settings.weekStartsMonday ? 1 : 0;
-  return addDays(d, -((d.getDay() - ws + 7) % 7));
-}
-const fmt = (opts) => new Intl.DateTimeFormat(undefined, opts);
+function weekStart(d) { return addDays(d, -((d.getDay() - (state.settings.weekStartsMonday ? 1 : 0) + 7) % 7)); }
+function rowWeek(rowStart) { return isoWeek(addDays(rowStart, state.settings.weekStartsMonday ? 0 : 1)); }
+
+const fmt = (o) => new Intl.DateTimeFormat(undefined, o);
 const F = {
   monthYear: fmt({ month: "long", year: "numeric" }),
   monthShort: fmt({ month: "short" }),
-  monthLong: fmt({ month: "long" }),
-  weekdayShort: fmt({ weekday: "short" }),
-  weekdayLong: fmt({ weekday: "long" }),
+  wdShort: fmt({ weekday: "short" }),
+  wdLong: fmt({ weekday: "long" }),
   full: fmt({ weekday: "long", day: "numeric", month: "long", year: "numeric" }),
   dayMonth: fmt({ month: "short", day: "numeric" }),
-  dayTitle: fmt({ weekday: "short", day: "numeric", month: "short", year: "numeric" }),
+  short: fmt({ weekday: "short", month: "short", day: "numeric" }),
 };
 
 /* ----------------------------------------------------------- calendar --- */
@@ -86,84 +83,59 @@ const calBody = $("#cal-body");
 const viewport = $("#cal-viewport");
 
 function renderCalendar(direction = 0) {
-  const s = state.settings;
-  const c = state.cursor;
-  const today = startOfDay(new Date());
+  const s = state.settings, c = state.cursor, today = startOfDay(new Date());
   let title = "", html = "";
-
   document.querySelectorAll("#views button").forEach((b) => b.classList.toggle("active", b.dataset.view === state.view));
 
   if (state.view === "month") {
     title = esc(F.monthYear.format(c));
-    const first = new Date(c.getFullYear(), c.getMonth(), 1);
-    const gridStart = weekStart(first);
-    const wk = s.showWeekNumbers;
-    html += `<div class="month${wk ? " with-wk" : ""}">`;
-    if (wk) html += `<div class="dow" title="ISO week">Wk</div>`;
-    for (let i = 0; i < 7; i++) html += `<div class="dow">${esc(F.weekdayShort.format(addDays(gridStart, i)).slice(0, 2))}</div>`;
+    const start = weekStart(new Date(c.getFullYear(), c.getMonth(), 1));
+    html = `<div class="month${s.showWeekNumbers ? " wk" : ""}">`;
+    if (s.showWeekNumbers) html += `<div></div>`;
+    for (let i = 0; i < 7; i++) html += `<div class="dow">${esc(F.wdShort.format(addDays(start, i)).slice(0, 2))}</div>`;
     for (let r = 0; r < 6; r++) {
-      const rowStart = addDays(gridStart, r * 7);
-      // ISO weeks run Monday to Sunday; label each row by its Monday.
-      if (wk) html += `<div class="wk">${isoWeek(addDays(rowStart, s.weekStartsMonday ? 0 : 1))}</div>`;
+      const rs = addDays(start, r * 7);
+      if (s.showWeekNumbers) html += `<div class="wkn" title="Week ${rowWeek(rs)}">${rowWeek(rs)}</div>`;
       for (let i = 0; i < 7; i++) {
-        const d = addDays(rowStart, i);
+        const d = addDays(rs, i);
         const cls = ["day"];
         if (d.getMonth() !== c.getMonth()) cls.push("other");
-        if (d.getDay() === 0 || d.getDay() === 6) cls.push("weekend");
         if (sameDay(d, today)) cls.push("today");
-        if (sameDay(d, c)) cls.push("selected");
+        if (sameDay(d, c)) cls.push("sel");
         html += `<button class="${cls.join(" ")}" data-date="${dateKey(d)}" title="${esc(F.full.format(d))}"><span>${d.getDate()}</span></button>`;
       }
     }
     html += `</div>`;
   } else if (state.view === "week") {
-    const start = weekStart(c);
-    const end = addDays(start, 6);
-    const sameMonth = start.getMonth() === end.getMonth();
-    const range = sameMonth
+    const start = weekStart(c), end = addDays(start, 6);
+    const range = start.getMonth() === end.getMonth()
       ? `${F.monthShort.format(start)} ${start.getDate()}–${end.getDate()}`
       : `${F.dayMonth.format(start)} – ${F.dayMonth.format(end)}`;
-    title = `${esc(range)}, ${end.getFullYear()} <span class="sub">· Wk ${isoWeek(addDays(start, s.weekStartsMonday ? 0 : 1))}</span>`;
-    html += `<div class="week">`;
+    title = `${esc(range)} <span class="wk">· W${rowWeek(start)}</span>`;
+    html = `<div class="week">`;
     for (let i = 0; i < 7; i++) {
       const d = addDays(start, i);
-      const cls = ["week-row"];
+      const cls = ["wrow"];
       if (sameDay(d, today)) cls.push("today");
-      if (sameDay(d, c)) cls.push("selected");
-      html += `<button class="${cls.join(" ")}" data-date="${dateKey(d)}">
-        <span class="num">${d.getDate()}</span>
-        <span class="name">${esc(F.weekdayLong.format(d))}<small>${esc(F.monthLong.format(d))} ${d.getDate()}</small></span>
-        <span class="doy">Day ${dayOfYear(d)}</span>
-      </button>`;
+      if (sameDay(d, c)) cls.push("sel");
+      html += `<button class="${cls.join(" ")}" data-date="${dateKey(d)}"><span class="n">${d.getDate()}</span><span class="d">${esc(F.wdLong.format(d))}</span><span class="m">${esc(F.monthShort.format(d))}</span></button>`;
     }
     html += `</div>`;
   } else {
-    title = esc(F.dayTitle.format(c));
+    title = esc(F.monthYear.format(c));
     const diff = Math.round((c - today) / 86400000);
-    const rel = diff === 0 ? "Today" : diff === 1 ? "Tomorrow" : diff === -1 ? "Yesterday"
-      : diff > 0 ? `In ${diff} days` : `${-diff} days ago`;
-    html += `<div class="dayview">
-      <div class="big-card">
-        <div class="mon">${esc(F.monthLong.format(c))} ${c.getFullYear()}</div>
-        <div class="dnum">${c.getDate()}</div>
-        <div class="dname">${esc(F.weekdayLong.format(c))}</div>
-      </div>
-      <div class="rel">${rel}</div>
-      <div class="facts">
-        <div class="fact"><b>${isoWeek(c)}</b><span>Week</span></div>
-        <div class="fact"><b>${dayOfYear(c)}</b><span>of ${daysInYear(c.getFullYear())} days</span></div>
-        <div class="fact"><b>Q${Math.floor(c.getMonth() / 3) + 1}</b><span>Quarter</span></div>
-      </div>
+    const rel = diff === 0 ? "Today" : diff === 1 ? "Tomorrow" : diff === -1 ? "Yesterday" : diff > 0 ? `In ${diff} days` : `${-diff} days ago`;
+    html = `<div class="dayv">
+      <div class="wd">${esc(F.wdLong.format(c))}</div>
+      <div class="num">${c.getDate()}</div>
+      <div class="facts">${rel} · Week ${isoWeek(c)} · Day ${dayOfYear(c)}</div>
     </div>`;
   }
 
   $("#cal-title").innerHTML = title;
   calBody.innerHTML = html;
   calBody.classList.remove("slide-next", "slide-prev");
-  if (direction) {
-    void calBody.offsetWidth; // restart the animation
-    calBody.classList.add(direction > 0 ? "slide-next" : "slide-prev");
-  }
+  if (direction) { void calBody.offsetWidth; calBody.classList.add(direction > 0 ? "slide-next" : "slide-prev"); }
 }
 
 function step(dir) {
@@ -172,49 +144,47 @@ function step(dir) {
   renderCalendar(dir);
 }
 
-function goToday() {
-  const today = startOfDay(new Date());
-  const dir = Math.sign(today - state.cursor);
-  state.cursor = today;
-  renderCalendar(dir);
-}
-
 function setView(view) {
   if (state.view === view) return;
   state.view = view;
   renderCalendar();
-  saveSettings({ calendarView: view }, { quiet: true });
+  saveSettings({ calendarView: view });
+}
+
+/** Select a date and show the clocks on that day at the current time of day. */
+function selectDate(d, direction = 0) {
+  state.cursor = d;
+  const now = new Date();
+  state.pinned = sameDay(d, now) ? null
+    : new Date(d.getFullYear(), d.getMonth(), d.getDate(), now.getHours(), now.getMinutes()).getTime();
+  renderCalendar(direction);
+  updateClocks();
+}
+
+function goToday() {
+  const t = startOfDay(new Date());
+  selectDate(t, Math.sign(t - state.cursor));
 }
 
 calBody.addEventListener("click", (e) => {
-  const btn = e.target.closest("[data-date]");
-  if (!btn) return;
-  const d = fromKey(btn.dataset.date);
-  if (state.view === "week") {
-    state.cursor = d;
-    state.view = "day";
-    renderCalendar();
-    saveSettings({ calendarView: "day" }, { quiet: true });
-    return;
-  }
-  const dir = d.getMonth() !== state.cursor.getMonth() || d.getFullYear() !== state.cursor.getFullYear() ? Math.sign(d - state.cursor) : 0;
-  state.cursor = d;
-  renderCalendar(dir);
+  const b = e.target.closest("[data-date]");
+  if (!b) return;
+  const d = fromKey(b.dataset.date);
+  const monthChange = state.view === "month" && (d.getMonth() !== state.cursor.getMonth() || d.getFullYear() !== state.cursor.getFullYear());
+  selectDate(d, monthChange ? Math.sign(d - state.cursor) : 0);
 });
 calBody.addEventListener("dblclick", (e) => {
-  const btn = e.target.closest(".day[data-date]");
-  if (!btn) return;
-  state.cursor = fromKey(btn.dataset.date);
-  setView("day");
+  const b = e.target.closest("[data-date]");
+  if (b && state.view !== "day") setView("day");
 });
 
 $("#cal-prev").addEventListener("click", () => step(-1));
 $("#cal-next").addEventListener("click", () => step(1));
-$("#cal-today").addEventListener("click", goToday);
+$("#cal-title").addEventListener("click", goToday);
 document.querySelectorAll("#views button").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
 
-/* Swipe: two-finger trackpad swipes arrive as horizontal wheel events. One
- * gesture (including its momentum tail) moves exactly one step. */
+/* Two-finger trackpad swipes arrive as horizontal wheel events; one gesture,
+ * momentum included, moves exactly one step. */
 let wheelAcc = 0, wheelLocked = false, wheelTimer = null;
 viewport.addEventListener("wheel", (e) => {
   if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
@@ -223,85 +193,58 @@ viewport.addEventListener("wheel", (e) => {
   wheelTimer = setTimeout(() => { wheelAcc = 0; wheelLocked = false; }, 200);
   if (wheelLocked) return;
   wheelAcc += e.deltaX;
-  if (Math.abs(wheelAcc) > 40) {
-    step(wheelAcc > 0 ? 1 : -1);
-    wheelLocked = true;
-    wheelAcc = 0;
-  }
+  if (Math.abs(wheelAcc) > 40) { step(wheelAcc > 0 ? 1 : -1); wheelLocked = true; wheelAcc = 0; }
 }, { passive: false });
 
-/* Mouse / touch drag also swipes. */
-let drag = null, suppressClick = false;
-viewport.addEventListener("pointerdown", (e) => {
-  if (e.button !== 0) return;
-  drag = { x: e.clientX, y: e.clientY, moved: false };
-});
+/* Mouse or touch drag on the calendar swipes too. */
+let calDrag = null, suppressClick = false;
+viewport.addEventListener("pointerdown", (e) => { if (e.button === 0) calDrag = { x: e.clientX, y: e.clientY, moved: false }; });
 window.addEventListener("pointermove", (e) => {
-  if (!drag) return;
-  const dx = e.clientX - drag.x;
-  if (!drag.moved && Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(e.clientY - drag.y)) drag.moved = true;
-  if (drag.moved) calBody.style.transform = `translateX(${dx * 0.4}px)`;
+  if (!calDrag) return;
+  const dx = e.clientX - calDrag.x;
+  if (!calDrag.moved && Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(e.clientY - calDrag.y)) calDrag.moved = true;
+  if (calDrag.moved) calBody.style.transform = `translateX(${dx * 0.4}px)`;
 });
 window.addEventListener("pointerup", (e) => {
-  if (!drag) return;
-  const dx = e.clientX - drag.x;
+  if (!calDrag) return;
+  const dx = e.clientX - calDrag.x;
   calBody.style.transform = "";
-  if (drag.moved) {
+  if (calDrag.moved) {
     suppressClick = true;
     setTimeout(() => (suppressClick = false), 0);
     if (Math.abs(dx) > 50) step(dx < 0 ? 1 : -1);
   }
-  drag = null;
+  calDrag = null;
 });
-viewport.addEventListener("click", (e) => {
-  if (suppressClick) { e.stopPropagation(); e.preventDefault(); }
-}, true);
+viewport.addEventListener("click", (e) => { if (suppressClick) { e.stopPropagation(); e.preventDefault(); } }, true);
 
 /* ------------------------------------------------------- time zones --- */
 
 const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-const partsFmtCache = new Map();
-function partsFmt(tz) {
-  if (!partsFmtCache.has(tz)) {
-    partsFmtCache.set(tz, new Intl.DateTimeFormat("en-US", {
-      timeZone: tz, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric",
-    }));
-  }
-  return partsFmtCache.get(tz);
-}
-/** Wall-clock fields of an instant in a time zone. */
+const pf = new Map();
 function wall(tz, ms) {
+  if (!pf.has(tz)) pf.set(tz, new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric" }));
   const p = {};
-  for (const { type, value } of partsFmt(tz).formatToParts(new Date(ms))) p[type] = value;
+  for (const { type, value } of pf.get(tz).formatToParts(new Date(ms))) p[type] = value;
   return { y: +p.year, mo: +p.month, d: +p.day, h: +p.hour % 24, mi: +p.minute };
 }
-/** Minutes the zone is ahead of UTC at an instant. */
 function tzOffset(tz, ms) {
   const w = wall(tz, ms);
-  const asUtc = Date.UTC(w.y, w.mo - 1, w.d, w.h, w.mi);
-  return Math.round((asUtc - Math.floor(ms / 60000) * 60000) / 60000);
+  return Math.round((Date.UTC(w.y, w.mo - 1, w.d, w.h, w.mi) - Math.floor(ms / 60000) * 60000) / 60000);
 }
-/** The instant at which a zone's clock reads the given wall time. */
 function wallToInstant(tz, y, mo, d, h, mi) {
   const utc = Date.UTC(y, mo - 1, d, h, mi);
-  let guess = utc - tzOffset(tz, utc) * 60000;
-  guess = utc - tzOffset(tz, guess) * 60000;
-  return guess;
+  return utc - tzOffset(tz, utc - tzOffset(tz, utc) * 60000) * 60000;
 }
-function isValidTz(tz) {
-  try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); return true; } catch { return false; }
-}
-function formatDuration(min, { signed = true } = {}) {
-  const sign = min < 0 ? "−" : "+";
-  const a = Math.abs(min);
-  const h = Math.floor(a / 60), m = a % 60;
-  const body = h && m ? `${h}h ${m}m` : h ? `${h}h` : `${m}m`;
-  return signed ? sign + body : body;
+function isValidTz(tz) { try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); return true; } catch { return false; } }
+function dur(min, signed = true) {
+  const a = Math.abs(min), h = Math.floor(a / 60), m = a % 60;
+  const body = h && m ? `${h}h${m}m` : h ? `${h}h` : `${m}m`;
+  return signed ? (min < 0 ? "−" : "+") + body : body;
 }
 function tzName(tz) {
   const known = (window.CITIES || []).find((c) => c.tz === tz && tz.endsWith(c.name.replace(/ /g, "_")));
-  if (known) return known.name;
-  return tz.split("/").pop().replace(/_/g, " ");
+  return known ? known.name : tz.split("/").pop().replace(/_/g, " ");
 }
 function timeParts(tz, ms) {
   const h12 = !state.settings.use24h;
@@ -315,96 +258,71 @@ function timeParts(tz, ms) {
 }
 const round15 = (ms) => Math.round(ms / 900000) * 900000;
 
-function hourColor(h) {
-  if (h >= 9 && h < 18) return "var(--work)";
-  if (h === 8 || h === 18) return "var(--day)";
-  if ((h >= 6 && h < 8) || (h > 18 && h < 21)) return "var(--dawn)";
-  return "var(--night)";
-}
-/** 24h bar centred on the shown instant, coloured by the city's local hours. */
-function stripGradient(tz, ms) {
-  const start = ms - 12 * 3600000;
-  const w = wall(tz, start);
-  const lm = w.h * 60 + w.mi;
-  let t = 0, hour = w.h, seg = 60 - (lm % 60);
-  const stops = [];
-  while (t < 1440) {
-    const end = Math.min(1440, t + seg);
-    stops.push(`${hourColor(hour % 24)} ${(t / 14.4).toFixed(2)}% ${(end / 14.4).toFixed(2)}%`);
-    t = end; hour++; seg = 60;
-  }
-  return `linear-gradient(to right, ${stops.join(", ")})`;
-}
-
-/* -------------------------------------------------------- world clock --- */
+/* ------------------------------------------------------------ cities --- */
 
 const cityList = $("#city-list");
 const scrub = $("#scrub");
-let scrubbing = false;
-let editingIndex = null;
+let scrubbing = false, editingIndex = null;
 
-function allCities() {
-  return [{ name: tzName(localTz), tz: localTz, local: true }, ...state.settings.cities];
-}
-function shownInstant() { return state.pinned ?? Date.now(); }
+function allCities() { return [{ name: tzName(localTz), tz: localTz, local: true }, ...state.settings.cities]; }
+function shown() { return state.pinned ?? Date.now(); }
 
 function renderCityList() {
   cityList.innerHTML = allCities().map((c, i) => `
-    <li class="city${c.local ? "" : " removable"}" data-index="${i}">
-      ${c.local ? "" : `<button class="remove" title="Remove ${esc(c.name)}" data-remove="${i}">×</button>`}
-      <div class="nm"><span class="label">${esc(c.name)}</span>${c.local ? `<span class="badge">LOCAL</span>` : ""}</div>
-      <div class="meta"></div>
-      <div class="tm"><button class="time" title="Click to set a time in ${esc(c.name)}"></button></div>
-      <div class="strip" title="Drag to shift time"></div>
+    <li class="city" data-index="${i}">
+      <div class="l"><span class="nm">${esc(c.name)}</span><span class="mt"></span></div>
+      ${c.local ? "" : `<button class="x" data-remove="${i}" title="Remove" aria-label="Remove ${esc(c.name)}">×</button>`}
+      <button class="tm" title="Click to type a time"></button>
     </li>`).join("");
   editingIndex = null;
   updateClocks();
 }
 
 function updateClocks() {
-  const ms = shownInstant();
-  const now = Date.now();
-  const cities = allCities();
-  const localWall = wall(localTz, ms);
-  const localOff = tzOffset(localTz, ms);
+  const ms = shown(), now = Date.now(), cities = allCities();
+  const lw = wall(localTz, ms), lo = tzOffset(localTz, ms);
 
   cityList.querySelectorAll(".city").forEach((li) => {
-    const i = +li.dataset.index;
-    const c = cities[i];
+    const i = +li.dataset.index, c = cities[i];
     if (!c) return;
     const w = wall(c.tz, ms);
-    const dayDiff = Math.round((Date.UTC(w.y, w.mo - 1, w.d) - Date.UTC(localWall.y, localWall.mo - 1, localWall.d)) / 86400000);
-    const rel = dayDiff === 0 ? "Today" : dayDiff === 1 ? "Tomorrow" : dayDiff === -1 ? "Yesterday" : dayDiff > 0 ? `+${dayDiff} days` : `${dayDiff} days`;
-    const diff = tzOffset(c.tz, ms) - localOff;
-    const wd = F.weekdayShort.format(new Date(w.y, w.mo - 1, w.d));
-    const date = `${wd}, ${F.dayMonth.format(new Date(w.y, w.mo - 1, w.d))}`;
-    li.querySelector(".meta").textContent = c.local ? `${rel} · ${date}` : `${rel} · ${date} · ${diff === 0 ? "same time" : formatDuration(diff)}`;
+    const dd = Math.round((Date.UTC(w.y, w.mo - 1, w.d) - Date.UTC(lw.y, lw.mo - 1, lw.d)) / 86400000);
+    const day = F.wdShort.format(new Date(w.y, w.mo - 1, w.d)) + " " + w.d;
+    const diff = tzOffset(c.tz, ms) - lo;
+    const rel = dd === 0 ? "" : dd > 0 ? " · next day" : " · prev day";
+    li.querySelector(".mt").textContent = c.local ? `Local · ${day}` : `${diff === 0 ? "±0" : dur(diff)} · ${day}${rel}`;
     if (editingIndex !== i) {
       const { time, period } = timeParts(c.tz, ms);
-      li.querySelector(".tm").innerHTML = `<button class="time" title="Click to set a time in ${esc(c.name)}">${esc(time)}${period ? `<span class="ampm">${esc(period)}</span>` : ""}</button>`;
+      li.querySelector(".tm").innerHTML = esc(time) + (period ? `<small>${esc(period)}</small>` : "");
     }
-    li.querySelector(".strip").style.background = stripGradient(c.tz, ms);
   });
 
+  const on = state.pinned !== null;
   const label = $("#scrub-label");
-  if (state.pinned === null) {
-    label.textContent = "Now";
-    label.classList.remove("shifted");
-    $("#scrub-now").disabled = true;
-  } else {
-    const diffMin = Math.round((state.pinned - now) / 60000);
-    label.textContent = Math.abs(diffMin) < 1 ? "Now (pinned)" : `${formatDuration(Math.abs(diffMin), { signed: false })} ${diffMin > 0 ? "from now" : "ago"}`;
-    label.classList.add("shifted");
-    $("#scrub-now").disabled = false;
+  if (!on) label.textContent = "now";
+  else {
+    const m = Math.round((state.pinned - now) / 60000);
+    const sameDate = sameDay(new Date(state.pinned), new Date(now));
+    label.textContent = sameDate ? (Math.abs(m) < 1 ? "now" : dur(m)) : F.short.format(new Date(state.pinned));
   }
+  label.classList.toggle("on", on);
+  scrub.classList.toggle("on", on);
+  cityList.classList.toggle("on", on);
   if (!scrubbing) {
-    const v = state.pinned === null ? 0 : Math.round((state.pinned - now) / 60000 / 15) * 15;
+    const v = on ? Math.round((state.pinned - now) / 900000) * 15 : 0;
     scrub.value = String(Math.max(-1440, Math.min(1440, v)));
   }
 }
 
+/** Show the clocks at an instant (null = now) and keep the calendar in step. */
 function setPinned(ms) {
   state.pinned = ms;
+  const d = startOfDay(new Date(shown()));
+  if (!sameDay(d, state.cursor)) {
+    const dir = state.view === "month" && d.getMonth() !== state.cursor.getMonth() ? Math.sign(d - state.cursor) : 0;
+    state.cursor = d;
+    renderCalendar(dir);
+  }
   updateClocks();
 }
 
@@ -414,61 +332,48 @@ scrub.addEventListener("input", () => {
   const v = +scrub.value;
   setPinned(v === 0 ? null : round15(Date.now()) + v * 60000);
 });
-$("#scrub-now").addEventListener("click", () => setPinned(null));
+$("#scrub-label").addEventListener("click", () => setPinned(null));
 
-/* Drag (or click) a city's 24-hour bar to move time. */
-let stripDrag = null;
+/* Drag sideways across the city list to shift time: full width = 12 hours. */
+let listDrag = null;
 cityList.addEventListener("pointerdown", (e) => {
-  const strip = e.target.closest(".strip");
-  if (!strip || e.button !== 0) return;
-  strip.setPointerCapture(e.pointerId);
-  stripDrag = { strip, x: e.clientX, start: shownInstant(), width: strip.getBoundingClientRect().width, moved: false };
+  if (e.button !== 0 || e.target.closest("button, input")) return;
+  listDrag = { x: e.clientX, start: shown(), w: cityList.clientWidth, moved: false, id: e.pointerId };
 });
 cityList.addEventListener("pointermove", (e) => {
-  if (!stripDrag) return;
-  const dx = e.clientX - stripDrag.x;
-  if (Math.abs(dx) > 3) stripDrag.moved = true;
-  if (!stripDrag.moved) return;
-  // Dragging right moves the bar's content right, i.e. back in time.
-  setPinned(round15(stripDrag.start - (dx / stripDrag.width) * 86400000));
-});
-cityList.addEventListener("pointerup", (e) => {
-  if (!stripDrag) return;
-  if (!stripDrag.moved) {
-    const r = stripDrag.strip.getBoundingClientRect();
-    const p = (e.clientX - r.left) / r.width;
-    setPinned(round15(stripDrag.start + (p - 0.5) * 86400000));
+  if (!listDrag) return;
+  const dx = e.clientX - listDrag.x;
+  if (!listDrag.moved && Math.abs(dx) > 6) {
+    listDrag.moved = true;
+    cityList.setPointerCapture(listDrag.id);
+    cityList.classList.add("dragging");
   }
-  stripDrag = null;
+  if (listDrag.moved) setPinned(round15(listDrag.start + (dx / listDrag.w) * 12 * 3600000));
 });
+const endListDrag = () => { listDrag = null; cityList.classList.remove("dragging"); };
+cityList.addEventListener("pointerup", endListDrag);
+cityList.addEventListener("pointercancel", endListDrag);
 
-/* Click a time to type a new one for that city. */
+/* Click a time to type one, e.g. 14:30, 2:30pm or 9. */
 function parseTime(text) {
   const m = text.trim().toLowerCase().match(/^(\d{1,2})(?:[:.h]?(\d{2}))?\s*(am|pm|a|p)?$/);
   if (!m) return null;
   let h = +m[1];
   const mi = m[2] ? +m[2] : 0;
-  if (m[3]) {
-    if (h < 1 || h > 12) return null;
-    h = (h % 12) + (m[3].startsWith("p") ? 12 : 0);
-  }
-  if (h > 23 || mi > 59) return null;
-  return { h, mi };
+  if (m[3]) { if (h < 1 || h > 12) return null; h = (h % 12) + (m[3].startsWith("p") ? 12 : 0); }
+  return h > 23 || mi > 59 ? null : { h, mi };
 }
 
 cityList.addEventListener("click", (e) => {
   const rm = e.target.closest("[data-remove]");
   if (rm) { removeCity(+rm.dataset.remove - 1); return; }
-  const btn = e.target.closest("button.time");
+  const btn = e.target.closest("button.tm");
   if (!btn) return;
-  const li = btn.closest(".city");
-  const i = +li.dataset.index;
-  const c = allCities()[i];
-  const { time, period } = timeParts(c.tz, shownInstant());
+  const i = +btn.closest(".city").dataset.index, c = allCities()[i];
+  const { time, period } = timeParts(c.tz, shown());
   editingIndex = i;
-  const tm = li.querySelector(".tm");
-  tm.innerHTML = `<input type="text" value="${esc(time + (period ? " " + period : ""))}" aria-label="Time in ${esc(c.name)}" />`;
-  const input = tm.querySelector("input");
+  btn.outerHTML = `<input class="tm-in" type="text" value="${esc(time + (period ? " " + period : ""))}" aria-label="Time in ${esc(c.name)}" />`;
+  const input = cityList.querySelector(`.city[data-index="${i}"] input`);
   input.focus();
   input.select();
   let done = false;
@@ -476,15 +381,10 @@ cityList.addEventListener("click", (e) => {
     if (done) return;
     done = true;
     editingIndex = null;
-    if (commit) {
-      const t = parseTime(input.value);
-      if (t) {
-        const w = wall(c.tz, shownInstant());
-        setPinned(wallToInstant(c.tz, w.y, w.mo, w.d, t.h, t.mi));
-        return;
-      }
-    }
-    updateClocks();
+    const t = commit && parseTime(input.value);
+    input.outerHTML = `<button class="tm" title="Click to type a time"></button>`;
+    if (t) { const w = wall(c.tz, shown()); setPinned(wallToInstant(c.tz, w.y, w.mo, w.d, t.h, t.mi)); }
+    else updateClocks();
   };
   input.addEventListener("keydown", (ev) => {
     ev.stopPropagation();
@@ -494,191 +394,146 @@ cityList.addEventListener("click", (e) => {
   input.addEventListener("blur", () => finish(true));
 });
 
-/* Right-click menu on a city. */
+/* Right-click a city: move or remove it. */
 const ctx = $("#ctx-menu");
-function hideCtx() { ctx.classList.add("hidden"); }
+const hideCtx = () => ctx.classList.add("hidden");
 cityList.addEventListener("contextmenu", (e) => {
   const li = e.target.closest(".city");
   if (!li) return;
   e.preventDefault();
-  const i = +li.dataset.index;
-  const n = state.settings.cities.length;
-  if (i === 0) {
-    ctx.innerHTML = `<button disabled>Local time is always shown</button>`;
-  } else {
-    ctx.innerHTML = `
-      <button data-act="up" ${i <= 1 ? "disabled" : ""}>Move up</button>
-      <button data-act="down" ${i >= n ? "disabled" : ""}>Move down</button>
-      <button data-act="remove" class="danger">Remove</button>`;
-  }
+  const i = +li.dataset.index, n = state.settings.cities.length;
+  ctx.innerHTML = i === 0
+    ? `<button disabled>Local time</button>`
+    : `<button data-act="up" ${i <= 1 ? "disabled" : ""}>Move up</button>
+       <button data-act="down" ${i >= n ? "disabled" : ""}>Move down</button>
+       <button data-act="remove">Remove</button>`;
   ctx.dataset.index = i;
   ctx.classList.remove("hidden");
-  const panel = $("#panel").getBoundingClientRect();
-  const x = Math.min(e.clientX - panel.left, panel.width - ctx.offsetWidth - 6);
-  const y = Math.min(e.clientY - panel.top, panel.height - ctx.offsetHeight - 6);
-  ctx.style.left = `${x}px`;
-  ctx.style.top = `${y}px`;
+  const p = $("#panel").getBoundingClientRect();
+  ctx.style.left = `${Math.min(e.clientX - p.left, p.width - ctx.offsetWidth - 6)}px`;
+  ctx.style.top = `${Math.min(e.clientY - p.top, p.height - ctx.offsetHeight - 6)}px`;
 });
 ctx.addEventListener("click", (e) => {
   const b = e.target.closest("button[data-act]");
   if (!b) return;
-  const idx = +ctx.dataset.index - 1; // index into settings.cities
-  const cities = [...state.settings.cities];
-  if (b.dataset.act === "remove") { hideCtx(); removeCity(idx); return; }
-  const j = b.dataset.act === "up" ? idx - 1 : idx + 1;
-  [cities[idx], cities[j]] = [cities[j], cities[idx]];
+  const idx = +ctx.dataset.index - 1;
   hideCtx();
+  if (b.dataset.act === "remove") { removeCity(idx); return; }
+  const cities = [...state.settings.cities], j = b.dataset.act === "up" ? idx - 1 : idx + 1;
+  [cities[idx], cities[j]] = [cities[j], cities[idx]];
   saveSettings({ cities }).then(renderCityList);
 });
 document.addEventListener("pointerdown", (e) => { if (!ctx.contains(e.target)) hideCtx(); });
 
 function removeCity(idx) {
-  const cities = state.settings.cities.filter((_, k) => k !== idx);
-  saveSettings({ cities }).then(renderCityList);
+  saveSettings({ cities: state.settings.cities.filter((_, k) => k !== idx) }).then(renderCityList);
 }
 
-/* ------------------------------------------------------------ add city --- */
+/* ---------------------------------------------------------- add city --- */
 
-const addOverlay = $("#add-overlay");
-const search = $("#city-search");
-const results = $("#search-results");
-let resultItems = [], activeResult = 0;
+const addOverlay = $("#add-overlay"), search = $("#city-search"), results = $("#search-results");
+let found = [], active = 0, pool = null;
 const norm = (s) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
 
-let zoneCandidates = null;
 function candidates() {
-  if (zoneCandidates) return zoneCandidates;
+  if (pool) return pool;
   const list = (window.CITIES || []).map((c) => ({ ...c }));
-  const zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [];
   const named = new Set(list.map((c) => norm(c.name)));
+  const zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : [];
   for (const tz of zones) {
     const name = tz.split("/").pop().replace(/_/g, " ");
-    if (!named.has(norm(name)) && tz.includes("/")) list.push({ name, country: tz.split("/")[0], tz });
+    if (tz.includes("/") && !named.has(norm(name))) list.push({ name, country: tz.split("/")[0], tz });
   }
-  list.sort((a, b) => a.name.localeCompare(b.name));
-  zoneCandidates = list;
-  return list;
+  return (pool = list.sort((a, b) => a.name.localeCompare(b.name)));
 }
-
-function utcLabel(tz) {
-  const off = tzOffset(tz, Date.now());
-  if (off === 0) return "UTC";
-  const a = Math.abs(off);
-  return `UTC${off < 0 ? "−" : "+"}${Math.floor(a / 60)}${a % 60 ? ":" + String(a % 60).padStart(2, "0") : ""}`;
+function utc(tz) {
+  const o = tzOffset(tz, Date.now()), a = Math.abs(o);
+  return o === 0 ? "UTC" : `UTC${o < 0 ? "−" : "+"}${Math.floor(a / 60)}${a % 60 ? ":" + String(a % 60).padStart(2, "0") : ""}`;
 }
-
 function renderResults() {
   const q = norm(search.value.trim());
   const have = new Set(state.settings.cities.map((c) => c.name + "|" + c.tz));
-  resultItems = candidates()
+  found = candidates()
     .filter((c) => !have.has(c.name + "|" + c.tz) && isValidTz(c.tz))
     .filter((c) => !q || norm(c.name).includes(q) || norm(c.country).includes(q) || norm(c.tz).includes(q))
-    .sort((a, b) => (q ? (norm(b.name).startsWith(q) - norm(a.name).startsWith(q)) : 0))
+    .sort((a, b) => (q ? norm(b.name).startsWith(q) - norm(a.name).startsWith(q) : 0))
     .slice(0, 60);
-  activeResult = 0;
-  results.innerHTML = resultItems.length
-    ? resultItems.map((c, i) => `<li data-i="${i}" class="${i === 0 ? "active" : ""}"><span>${esc(c.name)} <small>${esc(c.country)}</small></span><small>${esc(utcLabel(c.tz))}</small></li>`).join("")
-    : `<li class="empty">No matching city or time zone</li>`;
+  active = 0;
+  results.innerHTML = found.length
+    ? found.map((c, i) => `<li data-i="${i}" class="${i ? "" : "active"}"><span>${esc(c.name)} <small>${esc(c.country)}</small></span><small>${esc(utc(c.tz))}</small></li>`).join("")
+    : `<li class="empty">No match</li>`;
 }
-
-function openAdd() {
-  addOverlay.classList.remove("hidden");
-  search.value = "";
-  renderResults();
-  search.focus();
-}
+function openAdd() { addOverlay.classList.remove("hidden"); search.value = ""; renderResults(); search.focus(); }
 function closeAdd() { addOverlay.classList.add("hidden"); }
-function addCity(c) {
-  const cities = [...state.settings.cities, { name: c.name, tz: c.tz }];
-  closeAdd();
-  saveSettings({ cities }).then(renderCityList);
-}
+function addCity(c) { closeAdd(); saveSettings({ cities: [...state.settings.cities, { name: c.name, tz: c.tz }] }).then(renderCityList); }
 
 $("#add-city").addEventListener("click", openAdd);
 $("#add-cancel").addEventListener("click", closeAdd);
 search.addEventListener("input", renderResults);
 search.addEventListener("keydown", (e) => {
-  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+  if ((e.key === "ArrowDown" || e.key === "ArrowUp") && found.length) {
     e.preventDefault();
-    if (!resultItems.length) return;
-    activeResult = (activeResult + (e.key === "ArrowDown" ? 1 : -1) + resultItems.length) % resultItems.length;
-    results.querySelectorAll("li").forEach((li, i) => li.classList.toggle("active", i === activeResult));
-    results.children[activeResult]?.scrollIntoView({ block: "nearest" });
-  } else if (e.key === "Enter" && resultItems[activeResult]) {
-    addCity(resultItems[activeResult]);
-  }
+    active = (active + (e.key === "ArrowDown" ? 1 : -1) + found.length) % found.length;
+    results.querySelectorAll("li").forEach((li, i) => li.classList.toggle("active", i === active));
+    results.children[active]?.scrollIntoView({ block: "nearest" });
+  } else if (e.key === "Enter" && found[active]) addCity(found[active]);
 });
-results.addEventListener("click", (e) => {
-  const li = e.target.closest("li[data-i]");
-  if (li) addCity(resultItems[+li.dataset.i]);
-});
+results.addEventListener("click", (e) => { const li = e.target.closest("li[data-i]"); if (li) addCity(found[+li.dataset.i]); });
 
-/* ------------------------------------------------------------ settings --- */
+/* ---------------------------------------------------------- settings --- */
 
-const settingsOverlay = $("#settings-overlay");
-const shortcutBtn = $("#shortcut-btn");
+const settingsOverlay = $("#settings-overlay"), keyBtn = $("#shortcut-btn");
 let recording = false;
-
 const MOD_ORDER = ["Control", "Alt", "Shift", "Command"];
-const MOD_SYMBOL = { Control: "⌃", Alt: "⌥", Shift: "⇧", Command: "⌘" };
-const KEY_SYMBOL = {
+const MOD_SYM = { Control: "⌃", Alt: "⌥", Shift: "⇧", Command: "⌘" };
+const KEY_SYM = {
   Space: "Space", Enter: "↩", Tab: "⇥", Backspace: "⌫", Delete: "⌦", ArrowUp: "↑", ArrowDown: "↓", ArrowLeft: "←", ArrowRight: "→",
   Comma: ",", Period: ".", Slash: "/", Semicolon: ";", Quote: "'", BracketLeft: "[", BracketRight: "]", Backslash: "\\",
   Backquote: "`", Minus: "-", Equal: "=", Home: "↖", End: "↘", PageUp: "⇞", PageDown: "⇟",
 };
-const MOD_ALIASES = { ctrl: "Control", control: "Control", alt: "Alt", option: "Alt", shift: "Shift", cmd: "Command", command: "Command", super: "Command", meta: "Command" };
+const MOD_ALIAS = { ctrl: "Control", control: "Control", alt: "Alt", option: "Alt", shift: "Shift", cmd: "Command", command: "Command", super: "Command", meta: "Command" };
 
-function displayShortcut(accel) {
-  const parts = accel.split("+");
-  const key = parts.pop();
-  const mods = parts.map((p) => MOD_ALIASES[p.toLowerCase()] || p).sort((a, b) => MOD_ORDER.indexOf(a) - MOD_ORDER.indexOf(b));
-  return mods.map((m) => MOD_SYMBOL[m] || m).join("") + (KEY_SYMBOL[key] || key.replace(/^Key/, "").replace(/^Digit/, ""));
+function showShortcut(accel) {
+  const parts = accel.split("+"), key = parts.pop();
+  const mods = parts.map((p) => MOD_ALIAS[p.toLowerCase()] || p).sort((a, b) => MOD_ORDER.indexOf(a) - MOD_ORDER.indexOf(b));
+  return mods.map((m) => MOD_SYM[m] || m).join("") + (KEY_SYM[key] || key.replace(/^Key|^Digit/, ""));
 }
-
 function keyFromCode(code) {
   if (/^Key[A-Z]$/.test(code)) return code.slice(3);
   if (/^Digit[0-9]$/.test(code)) return code.slice(5);
   if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
-  return KEY_SYMBOL[code] ? code : null;
+  return KEY_SYM[code] ? code : null;
 }
+function showErr(el, msg) { el.textContent = msg || ""; el.classList.toggle("hidden", !msg); }
 
 function renderSettings() {
   const s = state.settings;
-  shortcutBtn.textContent = displayShortcut(s.shortcut);
-  shortcutBtn.classList.remove("recording");
+  keyBtn.textContent = showShortcut(s.shortcut);
+  keyBtn.classList.remove("rec");
   $("#shortcut-reset").classList.toggle("hidden", s.shortcut === DEFAULT_SHORTCUT);
   document.querySelectorAll("[data-setting]").forEach((el) => (el.checked = !!s[el.dataset.setting]));
 }
-
-function showError(el, msg) {
-  el.textContent = msg || "";
-  el.classList.toggle("hidden", !msg);
-}
-
 function startRecording() {
   if (recording) return;
   recording = true;
-  showError($("#shortcut-error"), "");
-  shortcutBtn.classList.add("recording");
-  shortcutBtn.textContent = "Press keys…";
-  $("#shortcut-help").textContent = "Press the new combination. Esc cancels.";
+  showErr($("#shortcut-error"), "");
+  keyBtn.classList.add("rec");
+  keyBtn.textContent = "…";
+  $("#shortcut-help").textContent = "Press keys · Esc cancels";
   invoke("pause_shortcut");
 }
 function stopRecording() {
   if (!recording) return;
   recording = false;
-  $("#shortcut-help").textContent = "Click the shortcut to record a new one.";
+  $("#shortcut-help").textContent = "Click to record a new one";
   invoke("resume_shortcut");
   renderSettings();
 }
-
 async function applyShortcut(accel) {
   try {
     await invoke("validate_shortcut", { shortcut: accel });
-    await saveSettings({ shortcut: accel }, { errorEl: $("#shortcut-error") });
-  } catch (err) {
-    showError($("#shortcut-error"), String(err));
-  }
+    await saveSettings({ shortcut: accel }, $("#shortcut-error"));
+  } catch (err) { showErr($("#shortcut-error"), String(err)); }
 }
 
 document.addEventListener("keydown", async (e) => {
@@ -691,81 +546,43 @@ document.addEventListener("keydown", async (e) => {
   if (e.shiftKey) mods.push("Shift");
   if (e.metaKey) mods.push("Command");
   if (e.key === "Escape" && !mods.length) { stopRecording(); return; }
-  if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) {
-    shortcutBtn.textContent = mods.map((m) => MOD_SYMBOL[m]).join("") + "…";
-    return;
-  }
+  if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) { keyBtn.textContent = mods.map((m) => MOD_SYM[m]).join("") + "…"; return; }
   const key = keyFromCode(e.code);
-  if (!key) { showError($("#shortcut-error"), `"${e.key}" can't be used in a shortcut.`); return; }
-  if (!mods.length && !/^F\d+$/.test(key)) {
-    showError($("#shortcut-error"), "Use at least one modifier: ⌘ ⌃ ⌥ or ⇧.");
-    return;
-  }
-  const accel = [...mods, key].join("+");
-  recording = false; // keep the shortcut paused until saved, then resume
-  await applyShortcut(accel);
-  recording = true;
+  if (!key) { showErr($("#shortcut-error"), `"${e.key}" can't be used`); return; }
+  if (!mods.length && !/^F\d+$/.test(key)) { showErr($("#shortcut-error"), "Add a modifier: ⌘ ⌃ ⌥ or ⇧"); return; }
+  await applyShortcut([...mods, key].join("+"));
   stopRecording();
 }, true);
 
-shortcutBtn.addEventListener("click", startRecording);
+keyBtn.addEventListener("click", startRecording);
 $("#shortcut-reset").addEventListener("click", () => applyShortcut(DEFAULT_SHORTCUT));
+document.querySelectorAll("[data-setting]").forEach((el) => el.addEventListener("change", async () => {
+  if (!(await saveSettings({ [el.dataset.setting]: el.checked }, $("#settings-error")))) el.checked = !el.checked;
+  renderCalendar();
+  updateClocks();
+}));
 
-document.querySelectorAll("[data-setting]").forEach((el) => {
-  el.addEventListener("change", async () => {
-    const ok = await saveSettings({ [el.dataset.setting]: el.checked }, { errorEl: $("#settings-error") });
-    if (!ok) el.checked = !el.checked;
-    renderCalendar();
-    updateClocks();
-  });
-});
-
-function openSettings() {
-  hideCtx();
-  closeAdd();
-  showError($("#shortcut-error"), "");
-  showError($("#settings-error"), "");
-  renderSettings();
-  settingsOverlay.classList.remove("hidden");
-}
-function closeSettings() {
-  stopRecording();
-  settingsOverlay.classList.add("hidden");
-}
+function openSettings() { hideCtx(); closeAdd(); showErr($("#shortcut-error"), ""); showErr($("#settings-error"), ""); renderSettings(); settingsOverlay.classList.remove("hidden"); }
+function closeSettings() { stopRecording(); settingsOverlay.classList.add("hidden"); }
 $("#settings-btn").addEventListener("click", openSettings);
 $("#settings-back").addEventListener("click", closeSettings);
 $("#quit-btn").addEventListener("click", () => invoke("quit_app"));
 
-async function saveSettings(patch, { errorEl = null, quiet = false } = {}) {
-  const next = { ...state.settings, ...patch };
+async function saveSettings(patch, errEl = null) {
   try {
-    state.settings = await invoke("save_settings", { settings: next });
-    if (errorEl) showError(errorEl, "");
-    if (!quiet && !settingsOverlay.classList.contains("hidden")) renderSettings();
+    state.settings = await invoke("save_settings", { settings: { ...state.settings, ...patch } });
+    if (errEl) showErr(errEl, "");
+    if (!settingsOverlay.classList.contains("hidden") && !recording) renderSettings();
     return true;
   } catch (err) {
-    if (errorEl) showError(errorEl, String(err));
-    else console.error(err);
+    if (errEl) showErr(errEl, String(err)); else console.error(err);
     return false;
   }
 }
 
-/* ---------------------------------------------------------------- tabs --- */
-
-function setTab(tab) {
-  state.tab = tab;
-  document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-  $("#page-calendar").classList.toggle("hidden", tab !== "calendar");
-  $("#page-clock").classList.toggle("hidden", tab !== "clock");
-  hideCtx();
-  if (tab === "clock") updateClocks();
-}
-document.querySelectorAll("#tabs button").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
-
-/* ------------------------------------------------------------ keyboard --- */
+/* ---------------------------------------------------------- keyboard --- */
 
 document.addEventListener("keydown", (e) => {
-  const typing = e.target.matches("input[type=text], input[type=search]");
   if (e.key === "Escape") {
     if (!ctx.classList.contains("hidden")) hideCtx();
     else if (!addOverlay.classList.contains("hidden")) closeAdd();
@@ -774,29 +591,22 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.metaKey && e.key === ",") { e.preventDefault(); openSettings(); return; }
-  if (e.metaKey && (e.key === "1" || e.key === "2")) { e.preventDefault(); setTab(e.key === "1" ? "calendar" : "clock"); return; }
   if (e.metaKey && e.key === "q") { invoke("quit_app"); return; }
-  if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.target.matches("input[type=text], input[type=search]") || e.metaKey || e.ctrlKey || e.altKey) return;
   if (!addOverlay.classList.contains("hidden") || !settingsOverlay.classList.contains("hidden")) return;
-  if (state.tab === "calendar") {
-    if (e.key === "ArrowLeft") step(-1);
-    else if (e.key === "ArrowRight") step(1);
-    else if (e.key.toLowerCase() === "t") goToday();
-    else if (e.key.toLowerCase() === "m") setView("month");
-    else if (e.key.toLowerCase() === "w") setView("week");
-    else if (e.key.toLowerCase() === "d") setView("day");
-  } else if (e.key.toLowerCase() === "n") {
-    setPinned(null);
-  }
+  const k = e.key.toLowerCase();
+  if (e.key === "ArrowLeft") step(-1);
+  else if (e.key === "ArrowRight") step(1);
+  else if (k === "t") goToday();
+  else if (k === "n") setPinned(null);
+  else if (k === "m") setView("month");
+  else if (k === "w") setView("week");
+  else if (k === "d") setView("day");
 });
 
-/* ---------------------------------------------------------------- init --- */
+/* -------------------------------------------------------------- init --- */
 
-window.addEventListener("blur", () => {
-  state.hiddenAt = Date.now();
-  stopRecording();
-  hideCtx();
-});
+window.addEventListener("blur", () => { state.hiddenAt = Date.now(); stopRecording(); hideCtx(); });
 
 function onShown() {
   // After a while away, come back to today and the current time.
@@ -811,18 +621,21 @@ function onShown() {
 
 async function init() {
   state.settings = await invoke("get_settings");
-  // Drop any saved city whose time zone this system doesn't know.
   state.settings.cities = (state.settings.cities || []).filter((c) => isValidTz(c.tz));
   state.view = ["month", "week", "day"].includes(state.settings.calendarView) ? state.settings.calendarView : "month";
+  state.todayKey = dateKey(new Date());
   renderCalendar();
   renderCityList();
-
   setInterval(() => {
-    const key = dateKey(new Date());
-    if (key !== state.todayKey) { state.todayKey = key; renderCalendar(); }
-    if (state.tab === "clock") updateClocks();
+    const k = dateKey(new Date());
+    if (k !== state.todayKey) {
+      // Midnight passed: keep "today" selected if it was.
+      if (state.pinned === null) state.cursor = startOfDay(new Date());
+      state.todayKey = k;
+      renderCalendar();
+    }
+    updateClocks();
   }, 1000);
-
   if (TAURI) TAURI.event.listen("popover-shown", onShown);
 }
 
