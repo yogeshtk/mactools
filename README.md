@@ -1,12 +1,14 @@
 # MenuCal
 
-A small macOS menubar app, written in Rust with [Tauri 2](https://tauri.app). It has two parts:
+A small macOS menubar app, written in Rust with [Tauri 2](https://tauri.app). One minimalist popover shows a month calendar on top and your favourite cities' clocks below it, so there are no tabs to switch.
 
-- **Calendar**: Month, Week and Day views. Swipe left or right with two fingers on the trackpad (or drag with the mouse) to move by one month, week or day. ISO week numbers and today are highlighted.
-- **World Clock**: your local time plus your favourite cities. You can pick a time in three ways and every city updates to match:
-  - drag the shared slider (±24 hours, in 15-minute steps)
-  - drag or click any city's 24-hour bar (night, morning/evening, working hours)
+- **Calendar**: a month grid. Swipe left or right with two fingers on the trackpad (or drag with the mouse) to move by one month. ISO week numbers and today are highlighted.
+- **Cities**: your local time plus your favourite cities. Pick a time and every city updates to match:
+  - click a date in the calendar to see every city on that day
+  - drag the thin time slider (±24 hours, in 15-minute steps), or drag sideways across the city list
   - click a city's time and type one, e.g. `14:30`, `2:30 pm` or `9`
+
+  Moving the time past midnight also moves the calendar's selected day. Click the label next to the slider to go back to now.
 
 The ⚙︎ button opens **Settings**:
 
@@ -22,13 +24,11 @@ The ⚙︎ button opens **Settings**:
 
 - **Left-click** the menubar icon, or press your shortcut, to open or close the popover. It also closes when you click elsewhere.
 - **Right-click** the menubar icon for Open/Quit.
-- **Cities:** click **＋ Add city** to search about 140 built-in cities or any IANA time zone. Hover a city and click the red × to remove it, or right-click it to move it up or down or remove it. The local time row is always shown first.
+- **Cities:** click **+ Add city** to search about 140 built-in cities or any IANA time zone. Hover a city and click × to remove it, or right-click it to move it up or down or remove it. The local time row is always shown first.
 - **Keyboard:**
-  - `←` / `→`: previous/next
-  - `T`: today
-  - `M` / `W` / `D`: Month, Week or Day view
-  - `N`: world clock back to now
-  - `⌘1` / `⌘2`: switch tabs
+  - `←` / `→`: previous/next month
+  - `T` (or click the month title): today
+  - `N`: clocks back to now
   - `⌘,`: settings
   - `Esc`: close
   - `⌘Q`: quit

@@ -35,7 +35,6 @@ pub struct Settings {
     pub show_week_numbers: bool,
     pub week_starts_monday: bool,
     pub launch_at_login: bool,
-    pub calendar_view: String,
     pub cities: Vec<City>,
 }
 
@@ -48,7 +47,6 @@ impl Default for Settings {
             show_week_numbers: true,
             week_starts_monday: false,
             launch_at_login: true,
-            calendar_view: "month".into(),
             cities: vec![
                 city("London", "Europe/London"),
                 city("New York", "America/New_York"),

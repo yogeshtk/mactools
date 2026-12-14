@@ -15,7 +15,7 @@ async function mockInvoke(cmd, args) {
   const key = "menucal-settings";
   const defaults = {
     shortcut: DEFAULT_SHORTCUT, use24h: true, showWeekNumbers: true, weekStartsMonday: false,
-    launchAtLogin: true, calendarView: "month",
+    launchAtLogin: true,
     cities: [
       { name: "London", tz: "Europe/London" },
       { name: "New York", tz: "America/New_York" },
@@ -38,7 +38,6 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 
 const state = {
   settings: null,
-  view: "month",
   cursor: startOfDay(new Date()),
   pinned: null, // ms timestamp the clocks show, or null for live "now"
   hiddenAt: null,
@@ -62,7 +61,6 @@ function isoWeek(d) {
   t.setUTCDate(t.getUTCDate() + 4 - (t.getUTCDay() || 7));
   return Math.ceil(((t - Date.UTC(t.getUTCFullYear(), 0, 1)) / 86400000 + 1) / 7);
 }
-function dayOfYear(d) { return Math.round((Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - Date.UTC(d.getFullYear(), 0, 1)) / 86400000) + 1; }
 function weekStart(d) { return addDays(d, -((d.getDay() - (state.settings.weekStartsMonday ? 1 : 0) + 7) % 7)); }
 function rowWeek(rowStart) { return isoWeek(addDays(rowStart, state.settings.weekStartsMonday ? 0 : 1)); }
 
@@ -84,55 +82,25 @@ const viewport = $("#cal-viewport");
 
 function renderCalendar(direction = 0) {
   const s = state.settings, c = state.cursor, today = startOfDay(new Date());
-  let title = "", html = "";
-  document.querySelectorAll("#views button").forEach((b) => b.classList.toggle("active", b.dataset.view === state.view));
-
-  if (state.view === "month") {
-    title = esc(F.monthYear.format(c));
-    const start = weekStart(new Date(c.getFullYear(), c.getMonth(), 1));
-    html = `<div class="month${s.showWeekNumbers ? " wk" : ""}">`;
-    if (s.showWeekNumbers) html += `<div></div>`;
-    for (let i = 0; i < 7; i++) html += `<div class="dow">${esc(F.wdShort.format(addDays(start, i)).slice(0, 2))}</div>`;
-    for (let r = 0; r < 6; r++) {
-      const rs = addDays(start, r * 7);
-      if (s.showWeekNumbers) html += `<div class="wkn" title="Week ${rowWeek(rs)}">${rowWeek(rs)}</div>`;
-      for (let i = 0; i < 7; i++) {
-        const d = addDays(rs, i);
-        const cls = ["day"];
-        if (d.getMonth() !== c.getMonth()) cls.push("other");
-        if (sameDay(d, today)) cls.push("today");
-        if (sameDay(d, c)) cls.push("sel");
-        html += `<button class="${cls.join(" ")}" data-date="${dateKey(d)}" title="${esc(F.full.format(d))}"><span>${d.getDate()}</span></button>`;
-      }
-    }
-    html += `</div>`;
-  } else if (state.view === "week") {
-    const start = weekStart(c), end = addDays(start, 6);
-    const range = start.getMonth() === end.getMonth()
-      ? `${F.monthShort.format(start)} ${start.getDate()}–${end.getDate()}`
-      : `${F.dayMonth.format(start)} – ${F.dayMonth.format(end)}`;
-    title = `${esc(range)} <span class="wk">· W${rowWeek(start)}</span>`;
-    html = `<div class="week">`;
+  const start = weekStart(new Date(c.getFullYear(), c.getMonth(), 1));
+  let html = `<div class="month${s.showWeekNumbers ? " wk" : ""}">`;
+  if (s.showWeekNumbers) html += `<div></div>`;
+  for (let i = 0; i < 7; i++) html += `<div class="dow">${esc(F.wdShort.format(addDays(start, i)).slice(0, 2))}</div>`;
+  for (let r = 0; r < 6; r++) {
+    const rs = addDays(start, r * 7);
+    if (s.showWeekNumbers) html += `<div class="wkn" title="Week ${rowWeek(rs)}">${rowWeek(rs)}</div>`;
     for (let i = 0; i < 7; i++) {
-      const d = addDays(start, i);
-      const cls = ["wrow"];
+      const d = addDays(rs, i);
+      const cls = ["day"];
+      if (d.getMonth() !== c.getMonth()) cls.push("other");
       if (sameDay(d, today)) cls.push("today");
       if (sameDay(d, c)) cls.push("sel");
-      html += `<button class="${cls.join(" ")}" data-date="${dateKey(d)}"><span class="n">${d.getDate()}</span><span class="d">${esc(F.wdLong.format(d))}</span><span class="m">${esc(F.monthShort.format(d))}</span></button>`;
+      html += `<button class="${cls.join(" ")}" data-date="${dateKey(d)}" title="${esc(F.full.format(d))}"><span>${d.getDate()}</span></button>`;
     }
-    html += `</div>`;
-  } else {
-    title = esc(F.monthYear.format(c));
-    const diff = Math.round((c - today) / 86400000);
-    const rel = diff === 0 ? "Today" : diff === 1 ? "Tomorrow" : diff === -1 ? "Yesterday" : diff > 0 ? `In ${diff} days` : `${-diff} days ago`;
-    html = `<div class="dayv">
-      <div class="wd">${esc(F.wdLong.format(c))}</div>
-      <div class="num">${c.getDate()}</div>
-      <div class="facts">${rel} · Week ${isoWeek(c)} · Day ${dayOfYear(c)}</div>
-    </div>`;
   }
+  html += `</div>`;
 
-  $("#cal-title").innerHTML = title;
+  $("#cal-title").textContent = F.monthYear.format(c);
   calBody.innerHTML = html;
   calBody.classList.remove("slide-next", "slide-prev");
   if (direction) { void calBody.offsetWidth; calBody.classList.add(direction > 0 ? "slide-next" : "slide-prev"); }
@@ -140,15 +108,8 @@ function renderCalendar(direction = 0) {
 
 function step(dir) {
   const c = state.cursor;
-  state.cursor = state.view === "month" ? addMonths(c, dir) : state.view === "week" ? addDays(c, 7 * dir) : addDays(c, dir);
+  state.cursor = addMonths(c, dir);
   renderCalendar(dir);
-}
-
-function setView(view) {
-  if (state.view === view) return;
-  state.view = view;
-  renderCalendar();
-  saveSettings({ calendarView: view });
 }
 
 /** Select a date and show the clocks on that day at the current time of day. */
@@ -170,21 +131,16 @@ calBody.addEventListener("click", (e) => {
   const b = e.target.closest("[data-date]");
   if (!b) return;
   const d = fromKey(b.dataset.date);
-  const monthChange = state.view === "month" && (d.getMonth() !== state.cursor.getMonth() || d.getFullYear() !== state.cursor.getFullYear());
+  const monthChange = (d.getMonth() !== state.cursor.getMonth() || d.getFullYear() !== state.cursor.getFullYear());
   selectDate(d, monthChange ? Math.sign(d - state.cursor) : 0);
-});
-calBody.addEventListener("dblclick", (e) => {
-  const b = e.target.closest("[data-date]");
-  if (b && state.view !== "day") setView("day");
 });
 
 $("#cal-prev").addEventListener("click", () => step(-1));
 $("#cal-next").addEventListener("click", () => step(1));
 $("#cal-title").addEventListener("click", goToday);
-document.querySelectorAll("#views button").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
 
 /* Two-finger trackpad swipes arrive as horizontal wheel events; one gesture,
- * momentum included, moves exactly one step. */
+ * momentum included, moves exactly one month. */
 let wheelAcc = 0, wheelLocked = false, wheelTimer = null;
 viewport.addEventListener("wheel", (e) => {
   if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
@@ -319,7 +275,7 @@ function setPinned(ms) {
   state.pinned = ms;
   const d = startOfDay(new Date(shown()));
   if (!sameDay(d, state.cursor)) {
-    const dir = state.view === "month" && d.getMonth() !== state.cursor.getMonth() ? Math.sign(d - state.cursor) : 0;
+    const dir = d.getMonth() !== state.cursor.getMonth() || d.getFullYear() !== state.cursor.getFullYear() ? Math.sign(d - state.cursor) : 0;
     state.cursor = d;
     renderCalendar(dir);
   }
@@ -599,9 +555,6 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "ArrowRight") step(1);
   else if (k === "t") goToday();
   else if (k === "n") setPinned(null);
-  else if (k === "m") setView("month");
-  else if (k === "w") setView("week");
-  else if (k === "d") setView("day");
 });
 
 /* -------------------------------------------------------------- init --- */
@@ -622,7 +575,6 @@ function onShown() {
 async function init() {
   state.settings = await invoke("get_settings");
   state.settings.cities = (state.settings.cities || []).filter((c) => isValidTz(c.tz));
-  state.view = ["month", "week", "day"].includes(state.settings.calendarView) ? state.settings.calendarView : "month";
   state.todayKey = dateKey(new Date());
   renderCalendar();
   renderCityList();
